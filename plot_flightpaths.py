@@ -11,18 +11,32 @@ import sys
 from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.figure import Figure
 
+_ALTITUDE_FIELDS = ("altitude", "alt_baro", "alt_geom")
+_JSON_SPACE = re.compile(r"[ \t\n\r]*")
+
 
 def observations(source):
-    """Flatten records and snapshots, including arrays of snapshots in file order."""
-    text = source.read_text(encoding="utf-8-sig")
+    """Yield the records of every JSON value in the file, in file order.
+
+    A value is a record, a snapshot with an aircraft list, or an array of
+    either. Values may follow one another, as in JSON Lines or in a file made
+    by appending snapshots.
+    """
+    try:
+        text = source.read_text(encoding="utf-8-sig")
+    except UnicodeDecodeError as error:
+        raise ValueError(f"{source} is not UTF-8 text: {error}") from None
     # Plot in double precision. Even very long integer literals decode to infinity
     # instead of aborting an otherwise valid capture at Python's integer digit limit.
     decoder = json.JSONDecoder(parse_int=float)
-    try:
-        documents = [decoder.decode(text)]
-    except json.JSONDecodeError:
-        documents = (decoder.decode(line) for line in text.splitlines() if line.strip())
-    for doc in documents:
+    start = _JSON_SPACE.match(text).end()
+    while start < len(text):
+        try:
+            doc, end = decoder.raw_decode(text, start)
+        except json.JSONDecodeError as error:
+            raise ValueError(f"{source} is not valid JSON at line {error.lineno}, "
+                             f"column {error.colno}: {error.msg}") from None
+        start = _JSON_SPACE.match(text, end).end()
         for item in doc if isinstance(doc, list) else [doc]:
             if isinstance(item, dict) and "aircraft" in item:
                 if not isinstance(item["aircraft"], list):
@@ -48,34 +62,53 @@ def _callsign(row):
     return value if re.fullmatch(r"[A-Z0-9]{1,8}", value) else None
 
 
+def _has_position(row):
+    """Tell whether a record reports where the aircraft is."""
+    # The data.json of older dump1090 versions sets validposition to 0 and writes
+    # 0 for lat and lon until it has located the aircraft. aircraft.json leaves
+    # lat and lon out instead.
+    if "validposition" in row:
+        return row["validposition"] == 1
+    place = row.get("lon"), row.get("lat")
+    return place != (None, None) and place != (0, 0)
+
+
 def _read_capture(source):
     tracks = {}
     names = {}
-    skipped = 0
+    counts = dict(no_position=0, no_altitude=0, invalid=0)
     for row in observations(source):
-        if isinstance(row, dict):
-            address = row.get("hex")
-            coords = row.get("lon"), row.get("lat"), row.get("altitude", row.get("alt_baro"))
-            if (isinstance(address, str) and re.fullmatch(r"~?[0-9a-fA-F]{6}", address)
-                    and all(_finite_number(v) for v in coords)
-                    and abs(coords[0]) <= 180 and abs(coords[1]) <= 90
-                    and math.ulp(coords[2]) <= 1):  # preserve at least whole-foot resolution
-                address = address.lower()
-                tracks.setdefault(address, []).append(coords)
-                name = _callsign(row)
-                if name:
-                    names.setdefault(address, set()).add(name)
-                continue
-        skipped += 1
+        address = row.get("hex") if isinstance(row, dict) else None
+        if not (isinstance(address, str) and re.fullmatch(r"~?[0-9a-fA-F]{6}", address)):
+            counts["invalid"] += 1
+            continue
+        if not _has_position(row):
+            counts["no_position"] += 1
+            continue
+        # A position on the ground or with no altitude number is drawn at 0 ft.
+        altitudes = [row[key] for key in _ALTITUDE_FIELDS if type(row.get(key)) in (float, int)]
+        coords = row.get("lon"), row.get("lat"), altitudes[0] if altitudes else 0
+        if not (all(_finite_number(v) for v in coords)
+                and abs(coords[0]) <= 180 and abs(coords[1]) <= 90
+                and math.ulp(coords[2]) <= 1):  # preserve at least whole-foot resolution
+            counts["invalid"] += 1
+            continue
+        if not altitudes:
+            counts["no_altitude"] += 1
+        address = address.lower()
+        tracks.setdefault(address, []).append(coords)
+        name = _callsign(row)
+        if name:
+            names.setdefault(address, set()).add(name)
     if not tracks:
-        raise ValueError("No valid positions with aircraft address, longitude, latitude and altitude")
-    return tracks, names, skipped
+        raise ValueError(f"{source} has no valid record with an aircraft address and a position")
+    return tracks, names, counts
 
 
 def read_tracks(source):
-    """Return complete tracks and the number of unusable positions."""
-    tracks, _, skipped = _read_capture(source)
-    return tracks, skipped
+    """Return the tracks and the counts of records left out or drawn at 0 ft."""
+    tracks, _, counts = _read_capture(source)
+    return tracks, counts
 
 
 def _selected(names, mode):
@@ -106,7 +139,7 @@ def plot(source, output, *, max_altitude=None, labels=False,
         raise ValueError("The altitude limit must be finite")
     if labels and callsign_labels:
         raise ValueError("Choose one label type")
-    tracks, names, skipped = _read_capture(source)
+    tracks, names, counts = _read_capture(source)
     visible = set()
     lowest = 0
     figure = Figure(figsize=(10, 7), layout="constrained")
@@ -141,7 +174,7 @@ def plot(source, output, *, max_altitude=None, labels=False,
         stream.write(image.getbuffer())
     if list_callsigns and visible:
         print(*sorted(visible), sep="\n")
-    return count, skipped
+    return count, counts
 
 
 def main():
@@ -161,10 +194,13 @@ def main():
                         help="include zero altitude without hiding negative readings")
     args = parser.parse_args()
     try:
-        count, skipped = plot(**vars(args))
+        count, counts = plot(**vars(args))
     except (OSError, ValueError, OverflowError) as error:
         parser.error(str(error))
-    print(f"Saved {count} tracks to {args.output}. Skipped {skipped} invalid records.",
+    print(f"Saved {args.output}. Tracks: {count}. "
+          f"Records without a position: {counts['no_position']}. "
+          f"Positions without an altitude, drawn at 0 ft: {counts['no_altitude']}. "
+          f"Invalid records: {counts['invalid']}.",
           file=sys.stderr if args.list_callsigns else sys.stdout)
 
 
